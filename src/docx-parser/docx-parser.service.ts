@@ -1,8 +1,25 @@
+import { createHmac, randomBytes } from 'node:crypto';
 import { Injectable, BadRequestException } from '@nestjs/common';
 import AdmZip from 'adm-zip';
 import archiver from 'archiver';
 import ExcelJS from 'exceljs';
 import { DOMParser, XMLSerializer } from '@xmldom/xmldom';
+
+// Replay the same Fisher–Yates choices for preview and every export of that preview.
+function examRandom(seed: string) {
+    let block = Buffer.alloc(0);
+    let offset = 0;
+    let counter = 0;
+    return () => {
+        if (offset === block.length) {
+            block = createHmac('sha256', seed).update(String(counter++)).digest();
+            offset = 0;
+        }
+        const value = block.readUInt32BE(offset);
+        offset += 4;
+        return value / 0x100000000;
+    };
+}
 
 export enum LineType {
     TAG = 'TAG',
@@ -1118,33 +1135,22 @@ export class DocxParserService {
             return { success: false, errors: allErrors };
         }
 
+        const mixSeed = randomBytes(16).toString('hex');
+        const random = examRandom(mixSeed);
         const allKeys: string[][] = [];
         let matrixLabels: string[] = [];
         let previewExamContent: any[] = [];
 
         for (let i = 0; i < numExams; i++) {
             const baseIdx = i % baseDatas.length;
-            const mixedVariant = this.generateExamVariant(baseDatas[baseIdx].questions, formatConfig, baseDatas[baseIdx].sectionHeadersByPart);
+            const mixedVariant = this.generateExamVariant(baseDatas[baseIdx].questions, formatConfig, baseDatas[baseIdx].sectionHeadersByPart, random);
             const LETTERS = ['A', 'B', 'C', 'D'];
 
             if (i === 0) {
                 matrixLabels = mixedVariant.map(q => this.getMatrixLabel(q.part, q.assignedNumber ?? 1, formatConfig));
             }
 
-            const variantKeys = mixedVariant.map(q => {
-                if (q.part === 4 || q.answers.length === 0) {
-                    return 'TL'; // Tự luận
-                }
-                if (q.part === 3 || (q.answers.length === 1 && q.answers[0].char.toUpperCase() === 'A')) {
-                    return q.answers[0].text.replace(/^#?[A-Da-d][\.\)]\s*/i, '').replace(/^(đáp\s*án|đáp\s*số|đs|trả\s*lời|kết\s*quả)\s*[:\.]?\s*/i, '').trim();
-                }
-                if (q.part === 2 || (q.answers.length === 4 && q.answers[0].char >= 'a' && q.answers[0].char <= 'z')) {
-                    return q.answers.map(a => a.isCorrect ? 'Đ' : 'S').join('');
-                }
-                const correctIndex = q.answers.findIndex(a => a.isCorrect);
-                return correctIndex !== -1 ? LETTERS[correctIndex] : '?';
-            });
-            allKeys.push(variantKeys);
+            allKeys.push(this.answerKeys(mixedVariant));
 
             if (i === 0) {
                 previewExamContent = mixedVariant.map((q, idx) => {
@@ -1240,21 +1246,38 @@ export class DocxParserService {
             return { success: false, errors: allErrors };
         }
 
-        return { success: true, matrix: allKeys, matrixLabels, previewExam: previewExamContent };
+        return { success: true, mixSeed, matrix: allKeys, matrixLabels, previewExam: previewExamContent };
     }
 
-    private shuffleArray<T>(array: T[]): T[] {
+    private answerKeys(questions: Question[]): string[] {
+        const LETTERS = ['A', 'B', 'C', 'D'];
+        return questions.map(q => {
+            if (q.part === 4 || q.answers.length === 0) {
+                return 'TL'; // Tự luận
+            }
+            if (q.part === 3 || (q.answers.length === 1 && q.answers[0].char.toUpperCase() === 'A')) {
+                return q.answers[0].text.replace(/^#?[A-Da-d][\.\)]\s*/i, '').replace(/^(đáp\s*án|đáp\s*số|đs|trả\s*lời|kết\s*quả)\s*[:\.]?\s*/i, '').trim();
+            }
+            if (q.part === 2 || (q.answers.length === 4 && q.answers[0].char >= 'a' && q.answers[0].char <= 'z')) {
+                return q.answers.map(a => a.isCorrect ? 'Đ' : 'S').join('');
+            }
+            const correctIndex = q.answers.findIndex(a => a.isCorrect);
+            return correctIndex !== -1 ? LETTERS[correctIndex] : '?';
+        });
+    }
+
+    private shuffleArray<T>(array: T[], random: () => number): T[] {
         const result = [...array];
         for (let i = result.length - 1; i > 0; i--) {
-            const j = Math.floor(Math.random() * (i + 1));
+            const j = Math.floor(random() * (i + 1));
             [result[i], result[j]] = [result[j], result[i]];
         }
         return result;
     }
 
-    private shuffleAnswersWithPins(answers: Answer[]): Answer[] {
+    private shuffleAnswersWithPins(answers: Answer[], random: () => number): Answer[] {
         const unpinnedAnswers = answers.filter(a => !a.isPinned);
-        const shuffledUnpinned = this.shuffleArray(unpinnedAnswers);
+        const shuffledUnpinned = this.shuffleArray(unpinnedAnswers, random);
         const result: Answer[] = [];
         let unpinnedIndex = 0;
 
@@ -1268,7 +1291,7 @@ export class DocxParserService {
         return result;
     }
 
-    generateExamVariant(questions: Question[], formatConfig?: FormatConfig, sectionHeadersByPart?: Map<number, any[]>): Question[] {
+    generateExamVariant(questions: Question[], formatConfig?: FormatConfig, sectionHeadersByPart?: Map<number, any[]>, random = Math.random): Question[] {
         const activeParts = formatConfig?.selectedParts && formatConfig.selectedParts.length > 0
             ? formatConfig.selectedParts
             : [1, 2, 3, 4];
@@ -1308,14 +1331,14 @@ export class DocxParserService {
             let blockQs = [...block.questions];
 
             if (block.gRule === 1 || block.gRule === 3) {
-                blockQs = this.shuffleArray(blockQs);
+                blockQs = this.shuffleArray(blockQs, random);
             }
 
             for (const q of blockQs) {
                 const clonedQuestion: Question = { ...q, answers: [...q.answers] };
 
                 if ((block.part === 1 || block.part === 2) && (block.gRule === 2 || block.gRule === 3)) {
-                    clonedQuestion.answers = this.shuffleAnswersWithPins(clonedQuestion.answers);
+                    clonedQuestion.answers = this.shuffleAnswersWithPins(clonedQuestion.answers, random);
                 }
 
                 mixedExam.push(clonedQuestion);
@@ -1627,7 +1650,8 @@ export class DocxParserService {
         return zip.toBuffer();
     }
 
-    async generateMultipleExamsZip(fileBuffers: Buffer[], numExams: number, startCode: number, startQuestion: number, headerInfo: HeaderInfo, archive: archiver.Archiver, formatConfig?: FormatConfig) {
+    async generateMultipleExamsZip(fileBuffers: Buffer[], numExams: number, startCode: number, startQuestion: number, headerInfo: HeaderInfo, archive: archiver.Archiver, formatConfig?: FormatConfig, mixSeed?: string) {
+        const random = mixSeed ? examRandom(mixSeed) : Math.random;
         const baseDatas: { buffer: Buffer; rawXml: string }[] = [];
 
         for (let fIdx = 0; fIdx < fileBuffers.length; fIdx++) {
@@ -1667,27 +1691,13 @@ export class DocxParserService {
             const classifiedLines = this.classifyParagraphs(domResult.paragraphs);
             const { questions, sectionHeadersByPart } = this.buildQuestionBlocks(classifiedLines, domResult.docDom, undefined, formatConfig?.selectedParts);
 
-            const mixedVariant = this.generateExamVariant(questions, formatConfig, sectionHeadersByPart);
+            const mixedVariant = this.generateExamVariant(questions, formatConfig, sectionHeadersByPart, random);
 
             if (i === 0) {
                 matrixLabels = mixedVariant.map(q => this.getMatrixLabel(q.part, q.assignedNumber ?? 1, formatConfig));
             }
 
-            const LETTERS = ['A', 'B', 'C', 'D'];
-            const variantKeys = mixedVariant.map(q => {
-                if (q.part === 4 || q.answers.length === 0) {
-                    return 'TL'; // Tự luận
-                }
-                if (q.part === 3 || (q.answers.length === 1 && q.answers[0].char.toUpperCase() === 'A')) {
-                    return q.answers[0].text.replace(/^#?[A-Da-d][\.\)]\s*/i, '').replace(/^(đáp\s*án|đáp\s*số|đs|trả\s*lời|kết\s*quả)\s*[:\.]?\s*/i, '').trim();
-                }
-                if (q.part === 2 || (q.answers.length === 4 && q.answers[0].char >= 'a' && q.answers[0].char <= 'z')) {
-                    return q.answers.map(a => a.isCorrect ? 'Đ' : 'S').join('');
-                }
-                const correctIndex = q.answers.findIndex(a => a.isCorrect);
-                return correctIndex !== -1 ? LETTERS[correctIndex] : '?';
-            });
-            allKeys.push(variantKeys);
+            allKeys.push(this.answerKeys(mixedVariant));
 
             const buffer = this.buildFinalDocx(baseData.buffer, domResult.docDom, classifiedLines, mixedVariant, startQuestion, currentCode, headerInfo, formatConfig);
             archive.append(buffer, { name: `${examPrefix}${currentCode}.docx` });

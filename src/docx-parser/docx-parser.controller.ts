@@ -54,15 +54,19 @@ export class DocxParserController {
         @Body('zipFileName') zipFileName: string = 'Bo_De_Thi.zip',
         @Body('examFilePrefix') examFilePrefix: string = 'Ma_de_',
         @Body('excelFileName') excelFileName: string = 'Dap_an_excel.xlsx',
-        @Res() res?: Response
+        @Res() res?: Response,
+        @Body('mixSeed') mixSeed?: string
     ) {
         if (!files || files.length === 0) {
             throw new BadRequestException('Vui lòng upload ít nhất 1 file đề gốc (.docx)');
         }
         for (const file of files) {
-            if (!file.originalname.endsWith('.docx')) throw new BadRequestException(`File ${file.originalname} không đúng định dạng .docx`);
+            if (!file.originalname.toLowerCase().endsWith('.docx')) throw new BadRequestException(`File ${file.originalname} không đúng định dạng .docx`);
         }
 
+        if (mixSeed !== undefined && !/^[a-f0-9]{32}$/.test(mixSeed)) {
+            throw new BadRequestException('Lượt xem trước không hợp lệ. Vui lòng kiểm định lại đề.');
+        }
         const rawZipName = zipFileName || 'Bo_De_Thi.zip';
         const finalZipName = rawZipName.endsWith('.zip') ? rawZipName : `${rawZipName}.zip`;
 
@@ -106,7 +110,7 @@ export class DocxParserController {
         };
 
         const fileBuffers = files.map(f => f.buffer);
-        await this.docxParserService.generateMultipleExamsZip(fileBuffers, nExams, sCode, sQuestion, headerInfo, archive, formatConfig);
+        await this.docxParserService.generateMultipleExamsZip(fileBuffers, nExams, sCode, sQuestion, headerInfo, archive, formatConfig, mixSeed);
 
         await archive.finalize();
     }
@@ -135,7 +139,7 @@ export class DocxParserController {
             throw new BadRequestException('Vui lòng upload ít nhất 1 file đề gốc (.docx)');
         }
         for (const file of files) {
-            if (!file.originalname.endsWith('.docx')) throw new BadRequestException(`File ${file.originalname} không đúng định dạng .docx`);
+            if (!file.originalname.toLowerCase().endsWith('.docx')) throw new BadRequestException(`File ${file.originalname} không đúng định dạng .docx`);
         }
 
         const nExams = parseInt(numExams, 10);
